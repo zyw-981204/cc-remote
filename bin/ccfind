@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# ccfind - Browse Claude Code + Codex sessions across all project directories.
+set -uo pipefail
+
+# ============== Configuration ==============
+CC_ROOT="$HOME/.claude/projects"
+CODEX_ROOT="$HOME/.codex/sessions"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ccfind"
+INDEX_FILE="$CACHE_DIR/index.tsv"
+SCRIPT_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+# ============== Helpers ==============
+stat_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
+}
+
+require() {
+  local missing=()
+  for cmd in fzf jq rg; do
+    command -v "$cmd" >/dev/null || missing+=("$cmd")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "ccfind requires: ${missing[*]}" >&2
+    echo "  brew install ${missing[*]}" >&2
+    exit 1
+  fi
+}
+
+# ============== Parsers ==============
+# Output TSV: source\tid\tcwd\tmtime_epoch\tfirst_prompt\tpath
+# Skip silently if cwd missing or file unreadable.
+
+parse_cc() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  local id cwd mtime
+  id=$(basename "$f" .jsonl)
+  cwd=$(head -n 200 "$f" 2>/dev/null | grep -m1 -o '"cwd":"[^"]*"' | sed 's/^"cwd":"//;s/"$//')
+  [[ -z "$cwd" ]] && return 0
+  mtime=$(stat_mtime "$f") || return 0
+  # CC stores three title flavors; each may appear repeatedly as the conversation evolves.
+  # One grep+jq pass: emit (custom_title, agent_name, ai_title) as TSV, taking LAST of each.
+  local titles ct an at
+  titles=$(grep -aE '"type":"(custom-title|agent-name|ai-title)"' "$f" 2>/dev/null \
+    | jq -srR '
+        split("\n") | map(select(length > 0)) | map(fromjson?)
+        | [
+            (([.[] | select(.type == "custom-title") | .customTitle] | last) // ""),
+            (([.[] | select(.type == "agent-name")   | .agentName]   | last) // ""),
+            (([.[] | select(.type == "ai-title")     | .aiTitle]     | last) // "")
+          ] | map(gsub("[\t\n]"; " "))
+        | @tsv
+      ' 2>/dev/null)
+  IFS=$'\t' read -r ct an at <<<"$titles"
+  # Pick display title: user rename > -n flag > AI summary > first user prompt fallback.
+  local title=""
+  if   [[ -n "$ct" ]]; then title="$ct"
+  elif [[ -n "$an" ]]; then title="$an"
+  elif [[ -n "$at" ]]; then title="$at"
+  else
+    title=$(head -n 200 "$f" 2>/dev/null \
+      | jq -rc 'select(.type == "user") | .message.content? // empty | select(type == "string") | gsub("[\t\n]"; " ") | if length > 160 then .[:160] + "…" else . end' 2>/dev/null \
+      | grep -vE '^[[:space:]]*<(command-|local-|system-|bash-|user-prompt-|file-history|hook-)' \
+      | head -1)
+  fi
+  [[ -z "$title" ]] && title="(no title)"
+  # Truncate display title (chars, via jq for unicode safety)
+  title=$(jq -rn --arg s "$title" '$s | if length > 160 then .[:160] + "…" else . end' 2>/dev/null)
+  # Aux text — everything else searchable about the session that isn't already the display title.
+  # Concatenated (deduplication doesn't matter, fzf treats it as one searchable string).
+  local search_aux="$ct $an $at"
+  printf 'cc\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$cwd" "$mtime" "$title" "$search_aux" "$f"
+}
+
+CODEX_INDEX="$HOME/.codex/session_index.jsonl"
+
+# Look up Codex AI-summarized thread name (instant: grep first match in small index)
+codex_thread_name() {
+  local id="$1"
+  [[ -f "$CODEX_INDEX" ]] || return 0
+  grep -m1 -F "\"$id\"" "$CODEX_INDEX" 2>/dev/null \
+    | jq -r '.thread_name // empty | gsub("[\t\n]"; " ") | if length > 160 then .[:160] + "…" else . end' 2>/dev/null
+}
+
+parse_codex() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  local meta id cwd mtime
+  meta=$(head -1 "$f" 2>/dev/null | jq -rc 'select(.type == "session_meta") | "\(.payload.id)\t\(.payload.cwd)"' 2>/dev/null)
+  [[ -z "$meta" ]] && return 0
+  id=${meta%%$'\t'*}
+  cwd=${meta#*$'\t'}
+  [[ -z "$cwd" ]] && return 0
+  mtime=$(stat_mtime "$f") || return 0
+  local thread_name first_prompt title
+  thread_name=$(codex_thread_name "$id")
+  first_prompt=$(head -n 500 "$f" 2>/dev/null \
+    | jq -rc '
+        select(.type == "response_item" and .payload.role == "user")
+        | .payload.content?
+        | if type == "array" then
+            .[]? | select(.type == "input_text") | .text
+          elif type == "string" then
+            .
+          else
+            empty
+          end
+        | gsub("[\t\n]"; " ")
+        | if length > 160 then .[:160] + "…" else . end
+      ' 2>/dev/null \
+    | grep -vE '^<(environment_context|user_instructions)' \
+    | head -1)
+  # Display title: AI thread_name > first real prompt > placeholder
+  if   [[ -n "$thread_name" ]]; then title="$thread_name"
+  elif [[ -n "$first_prompt" ]]; then title="$first_prompt"
+  else title="(no title)"
+  fi
+  # Aux text — the other source, so search can still find by either
+  local search_aux="$thread_name $first_prompt"
+  printf 'cdx\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$cwd" "$mtime" "$title" "$search_aux" "$f"
+}
+
+# ============== Index ==============
+build_index() {
+  mkdir -p "$CACHE_DIR"
+  local start now count
+  start=$(date +%s)
+  echo "Indexing sessions..." >&2
+  {
+    # Exclude subagent / tool-results jsonls — these are internal storage
+    # for tool calls within a session, not resumable top-level conversations.
+    # `|| true`: under `set -o pipefail`, a missing root (e.g. fresh HOME in
+    # tests, or user without codex installed) returns 1 from the [[ -d ]] guard,
+    # which would kill the whole pipeline and prevent the index from being
+    # written. Suppress that — emitting nothing for a missing root is correct.
+    { [[ -d "$CC_ROOT" ]] && find "$CC_ROOT" -name '*.jsonl' -type f \
+        -not -path '*/subagents/*' -not -path '*/tool-results/*' -print0 2>/dev/null \
+      | xargs -0 -n1 -P8 "$SCRIPT_PATH" --parse-cc; } || true
+    { [[ -d "$CODEX_ROOT" ]] && find "$CODEX_ROOT" -name 'rollout-*.jsonl' -type f -print0 2>/dev/null \
+      | xargs -0 -n1 -P8 "$SCRIPT_PATH" --parse-codex; } || true
+  } | LC_ALL=C sort -t$'\t' -k4,4nr > "$INDEX_FILE.tmp" && mv "$INDEX_FILE.tmp" "$INDEX_FILE"
+  now=$(date +%s)
+  count=$(wc -l < "$INDEX_FILE" | tr -d ' ')
+  echo "Indexed $count sessions in $((now-start))s" >&2
+}
+
+ensure_index() {
+  if [[ -f "$INDEX_FILE" ]]; then
+    # Skip rebuild if index is fresh enough. An in-flight session keeps writing
+    # to its own jsonl every turn, so a strict mtime check would rebuild every
+    # call. 5 minutes is a tolerable staleness for browsing history.
+    local index_age=$(( $(date +%s) - $(stat_mtime "$INDEX_FILE") ))
+    if [[ $index_age -lt 300 ]]; then return; fi
+    # Otherwise rebuild only if any jsonl is newer than the index
+    local newer
+    newer=$(find "$CC_ROOT" "$CODEX_ROOT" -name '*.jsonl' -newer "$INDEX_FILE" -print 2>/dev/null | head -1)
+    [[ -z "$newer" ]] && return
+  fi
+  build_index
+}
+
+# ============== Filters ==============
+apply_filters() {
+  local input
+  input=$(cat "$INDEX_FILE")
+  [[ -z "$input" ]] && return
+
+  if [[ -n "$SOURCE_FILTER" ]]; then
+    local code=$SOURCE_FILTER
+    [[ "$code" == "codex" ]] && code=cdx
+    input=$(awk -F'\t' -v s="$code" '$1 == s' <<<"$input")
+  fi
+  if [[ -n "$CWD_FILTER" ]]; then
+    input=$(awk -F'\t' -v p="$CWD_FILTER" 'index($3, p)' <<<"$input")
+  fi
+  if [[ -n "$TIME_FILTER" ]]; then
+    local cutoff
+    case "$TIME_FILTER" in
+      today) cutoff=$(date -v-1d +%s 2>/dev/null || date -d 'yesterday' +%s) ;;
+      week)  cutoff=$(date -v-7d +%s 2>/dev/null || date -d '7 days ago' +%s) ;;
+    esac
+    input=$(awk -F'\t' -v c="$cutoff" '($4+0) > c' <<<"$input")
+  fi
+  if [[ -n "$TITLE_FILTER" ]]; then
+    # Substring match against display title ($5) OR aux titles ($6) — case-insensitive.
+    # Aux carries the other CC title flavors and Codex first_prompt that weren't picked for display.
+    input=$(awk -F'\t' -v kw="$TITLE_FILTER" '
+      BEGIN { kw = tolower(kw) }
+      { if (index(tolower($5), kw) || index(tolower($6), kw)) print }
+    ' <<<"$input")
+  fi
+  if [[ -n "$CONTENT_FILTER" ]]; then
+    # Full-text search across whole jsonl bodies via rg
+    local paths matched=""
+    paths=$(awk -F'\t' '{print $7}' <<<"$input")
+    if [[ -n "$paths" ]]; then
+      matched=$(echo "$paths" | xargs rg -l --fixed-strings -- "$CONTENT_FILTER" 2>/dev/null | sort -u)
+    fi
+    if [[ -n "$matched" ]]; then
+      input=$(awk -F'\t' 'NR==FNR{keep[$0]=1;next} keep[$7]' \
+        <(echo "$matched") <(echo "$input"))
+    else
+      input=""
+    fi
+  fi
+  echo "$input"
+}
+
+# ============== Display formatting ==============
+# Input  TSV: src\tid\tcwd\tmtime\tprompt\tpath
+# Output TSV: <display-line>\t<src>\t<id>\t<cwd>\t<path>
+render_for_fzf() {
+  awk -F'\t' -v now="$(date +%s)" '
+    function reltime(t,   diff) {
+      diff = now - t
+      if (diff < 60)         return sprintf("%2ds", diff)
+      else if (diff < 3600)  return sprintf("%2dm", int(diff/60))
+      else if (diff < 86400) return sprintf("%2dh", int(diff/3600))
+      else if (diff < 604800)return sprintf("%2dd", int(diff/86400))
+      else                   return sprintf("%2dw", int(diff/604800))
+    }
+    function basenm(p,   arr, n) { n = split(p, arr, "/"); return arr[n] }
+    function trunc(s, w) { return (length(s) > w) ? substr(s, 1, w) : s }
+    function pad(s, w,   d) { d = w - length(s); return (d > 0) ? s sprintf("%*s", d, "") : s }
+    BEGIN {
+      YEL = "\033[33m"; CYN = "\033[36m"; GRY = "\033[90m"; RST = "\033[0m"
+      SEP = " " GRY "│" RST " "
+    }
+    {
+      src=$1; id=$2; cwd=$3; mtime=$4; title=$5; aux=$6; path=$7
+      gsub(/\t/, " ", title); gsub(/\t/, " ", aux)
+      cs = trunc(basenm(cwd), 28)
+      tt = trunc(title, 100)
+      tag = (src == "cdx") ? CYN "cdx" RST : YEL " cc" RST
+      tm  = GRY sprintf("%3s", reltime(mtime)) RST
+      pj  = GRY sprintf("%-28s", cs) RST
+      display = " " tag SEP tm SEP pj SEP tt
+      # fzf cols: 1=display(shown), 2=aux(hidden, searchable), 3-6=action data
+      printf "%s\t%s\t%s\t%s\t%s\t%s\n", display, aux, src, id, cwd, path
+    }
+  '
+}
+
+# ============== Preview pane ==============
+preview() {
+  local path="$1"
+  [[ -f "$path" ]] || { echo "(file gone: $path)"; return; }
+  local src mtime mtime_str count cwd first
+  src=cc
+  [[ "$path" == *"/.codex/"* ]] && src=codex
+  mtime=$(stat_mtime "$path")
+  mtime_str=$(date -r "$mtime" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$mtime" '+%Y-%m-%d %H:%M')
+  count=$(wc -l < "$path" | tr -d ' ')
+
+  if [[ "$src" == "cc" ]]; then
+    cwd=$(head -n 200 "$path" | grep -m1 -o '"cwd":"[^"]*"' | sed 's/^"cwd":"//;s/"$//')
+    first=$(head -n 200 "$path" \
+      | jq -rc 'select(.type == "user") | .message.content? // empty | select(type == "string")' 2>/dev/null \
+      | grep -vE '^[[:space:]]*<(command-|local-|system-|bash-|user-prompt-|file-history|hook-)' | head -1)
+  else
+    cwd=$(head -1 "$path" | jq -rc 'select(.type == "session_meta") | .payload.cwd' 2>/dev/null)
+    first=$(head -n 500 "$path" \
+      | jq -rc '
+          select(.type == "response_item" and .payload.role == "user")
+          | .payload.content?
+          | if type == "array" then
+              .[]? | select(.type == "input_text") | .text
+            elif type == "string" then
+              .
+            else
+              empty
+            end
+        ' 2>/dev/null \
+      | grep -vE '^<(environment_context|user_instructions)' | head -1)
+  fi
+
+  printf '\033[1m📁\033[0m %s\n' "$cwd"
+  printf '\033[1m🕐\033[0m %s   \033[1m💬\033[0m %s lines   \033[1m🔧\033[0m %s\n' "$mtime_str" "$count" "$src"
+  printf '──────────────────────────────────────────\n'
+  printf '\033[1m▸ first user prompt:\033[0m\n'
+  echo "${first:-(no prompt found)}" | head -c 1500
+  echo
+  echo
+  printf '\033[1m▸ last 3 assistant messages:\033[0m\n'
+  if [[ "$src" == "cc" ]]; then
+    tail -n 500 "$path" \
+      | jq -rc 'select(.type == "assistant") | .message.content? // empty | if type == "array" then (.[] | select(.type == "text") | .text) else . end' 2>/dev/null \
+      | tail -3 | while IFS= read -r line; do
+          echo '─'
+          echo "$line" | head -c 400
+          echo
+        done
+  else
+    tail -n 500 "$path" \
+      | jq -rc '
+          select(.type == "response_item" and .payload.role == "assistant")
+          | .payload.content?
+          | if type == "array" then
+              .[]? | select(.type == "output_text") | .text
+            elif type == "string" then
+              .
+            else
+              empty
+            end
+        ' 2>/dev/null \
+      | tail -3 | while IFS= read -r line; do
+          echo '─'
+          echo "$line" | head -c 400
+          echo
+        done
+  fi
+}
+
+# ============== Action: emit resume command ==============
+emit_resume() {
+  local src="$1" id="$2" cwd="$3"
+  local qcwd
+  qcwd=$(printf %q "$cwd")
+  if [[ "$src" == "cdx" || "$src" == "codex" ]]; then
+    printf 'cd %s && codex resume %s\n' "$qcwd" "$id"
+  else
+    printf 'cd %s && claude --resume %s\n' "$qcwd" "$id"
+  fi
+}
+
+# ============== TUI mode ==============
+run_tui() {
+  ensure_index
+  local input
+  input=$(apply_filters | render_for_fzf)
+  if [[ -z "$input" ]]; then
+    echo "No sessions match." >&2
+    exit 1
+  fi
+  local count selected
+  count=$(echo "$input" | wc -l | tr -d ' ')
+  selected=$(echo "$input" | fzf \
+    --ansi \
+    --delimiter=$'\t' \
+    --with-nth=1 \
+    --nth=1,2 \
+    --no-hscroll \
+    --preview="$SCRIPT_PATH --preview {6}" \
+    --preview-window='right:55%:wrap' \
+    --header="$count sessions  ·  search hits display + all stored titles  ·  Enter=resume  Esc=quit" \
+    --prompt='ccfind > ' \
+    ) || exit 0
+  [[ -z "$selected" ]] && exit 0
+  IFS=$'\t' read -r _display _aux src id cwd _path <<<"$selected"
+  # If stdout is a real terminal, the user ran ccfind directly: cd + exec.
+  # If stdout is piped/captured (e.g. by the cf() wrapper), print the command
+  # so the wrapper can eval it in the parent shell's context.
+  if [[ -t 1 ]]; then
+    cd "$cwd" || { echo "cd failed: $cwd" >&2; exit 1; }
+    if [[ "$src" == "cdx" ]]; then
+      exec codex resume "$id"
+    else
+      exec claude --resume "$id"
+    fi
+  else
+    emit_resume "$src" "$id" "$cwd"
+  fi
+}
+
+# ============== JSON mode ==============
+run_json() {
+  ensure_index
+  apply_filters | jq -Rsn '
+    [inputs | split("\n") | .[] | select(length > 0) | split("\t") | {
+      source: .[0],
+      id: .[1],
+      cwd: .[2],
+      mtime_epoch: (.[3] | tonumber),
+      title: .[4],
+      search_aux: .[5],
+      path: .[6]
+    }]
+  '
+}
+
+# ============== Help ==============
+show_install_help() {
+  cat <<'EOF'
+Add this shell function to ~/.zshrc or ~/.bashrc:
+
+  cf() {
+    local cmd
+    cmd=$(ccfind "$@") || return
+    [[ -n "$cmd" ]] && eval "$cmd"
+  }
+
+Then `cf` browses sessions; Enter cd's to the original cwd and resumes.
+Without the wrapper, `ccfind` prints the resume command to stdout.
+EOF
+}
+
+show_help() {
+  cat <<'EOF'
+Usage: ccfind [options] [title-keyword]
+
+Browse Claude Code + Codex sessions across all project directories.
+Sessions are sorted by last activity. On Enter, ccfind either:
+  · cd's + execs claude/codex resume directly (when run in a terminal), OR
+  · prints `cd ... && resume` to stdout (when output is piped — use cf()).
+
+Options:
+  --cwd <substring>     Restrict to sessions whose original cwd matches
+  --source cc|codex     Restrict to one tool
+  --today               Sessions modified within the last 24 hours
+  --week                Sessions modified within the last 7 days
+  --content <keyword>   Full-text search inside session bodies (rg)
+  --rebuild             Force re-index from scratch
+  --json                Dump filtered sessions as JSON (no TUI)
+  --install-help        Print shell function to install
+  -h, --help            Show this help
+
+Positional:
+  <title-keyword>       Substring match against session titles
+                        (CC: first user prompt; Codex: thread_name).
+                        For deep content search use --content.
+
+Examples:
+  ccfind                                Browse everything
+  ccfind refactor                       Sessions whose title mentions refactor
+  ccfind --content "rate limit"         Sessions whose body mentions it
+  ccfind --cwd my-app                   Only this repo
+  ccfind --source codex --week          Codex sessions from the past week
+  ccfind --json | jq '.[0]'             First entry as JSON
+EOF
+}
+
+# ============== Entry point ==============
+# Internal subcommands first (used by xargs / fzf preview)
+case "${1:-}" in
+  --parse-cc)    parse_cc "$2"; exit 0 ;;
+  --parse-codex) parse_codex "$2"; exit 0 ;;
+  --preview)     preview "$2"; exit 0 ;;
+esac
+
+CWD_FILTER=""
+SOURCE_FILTER=""
+TIME_FILTER=""
+TITLE_FILTER=""
+CONTENT_FILTER=""
+MODE="tui"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cwd)          CWD_FILTER="$2"; shift 2 ;;
+    --source)       SOURCE_FILTER="$2"; shift 2 ;;
+    --today)        TIME_FILTER="today"; shift ;;
+    --week)         TIME_FILTER="week"; shift ;;
+    --content)      CONTENT_FILTER="$2"; shift 2 ;;
+    --rebuild)      rm -f "$INDEX_FILE"; shift ;;
+    --json)         MODE="json"; shift ;;
+    --install-help) MODE="install-help"; shift ;;
+    -h|--help)      MODE="help"; shift ;;
+    -*)             echo "Unknown flag: $1" >&2; exit 2 ;;
+    *)              TITLE_FILTER="$1"; shift ;;
+  esac
+done
+
+require
+
+case "$MODE" in
+  tui)          run_tui ;;
+  json)         run_json ;;
+  install-help) show_install_help ;;
+  help)         show_help ;;
+esac

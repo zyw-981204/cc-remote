@@ -1,0 +1,37 @@
+{
+  "name": "cc-remote",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Remote control Claude Code and Codex CLI sessions from any device's browser",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "daemon",
+    "web",
+    "worker"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "dev:daemon": "bun run --cwd daemon dev",
+    "dev:web": "bun run --cwd web dev",
+    "dev:worker": "bun run --cwd worker dev",
+    "build": "bun run build:shared && bun run build:daemon && bun run build:web && bun run build:worker",
+    "build:shared": "bun run --cwd shared build",
+    "build:daemon": "bun run --cwd daemon build",
+    "build:web": "bun run --cwd web build",
+    "build:worker": "bun run --cwd worker build",
+    "smoke": "bun run scripts/smoke.ts",
+    "typecheck": "bun run --cwd shared typecheck && bun run --cwd daemon typecheck && bun run --cwd web typecheck && bun run --cwd worker typecheck",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "@types/bun": "latest",
+    "@types/ws": "^8.5.13",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  }
+}

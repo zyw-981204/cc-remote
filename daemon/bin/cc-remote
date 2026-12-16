@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# cc-remote 启动器：resolve symlink + 找 tsx + 跑 cli-tool.ts
+set -e
+# resolve symlink chain
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+# 找 tsx：先 daemon/node_modules，再 monorepo 根
+TSX=""
+for cand in "$DIR/../node_modules/.bin/tsx" "$DIR/../../daemon/node_modules/.bin/tsx" "$DIR/../../node_modules/.bin/tsx"; do
+  if [ -x "$cand" ]; then
+    TSX="$cand"
+    break
+  fi
+done
+if [ -z "$TSX" ]; then
+  TSX="$(command -v tsx 2>/dev/null || true)"
+fi
+if [ -z "$TSX" ] || [ ! -x "$TSX" ]; then
+  echo "tsx not found. cc-remote 需要在已安装依赖的 monorepo 里运行。" >&2
+  echo "Hint: cd <path-to-cc-remote> && bun install" >&2
+  exit 1
+fi
+
+exec "$TSX" "$DIR/../src/cli-tool.ts" "$@"

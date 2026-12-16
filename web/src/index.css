@@ -1,0 +1,122 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+@theme {
+  --color-brand: oklch(0.7 0.18 145);
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+/*
+ * 移动端（pointer: coarse = 触屏设备）藏掉 xterm 自带的 helper textarea。
+ * xterm 在 touch 时 programmatic focus 它会跟我们的 hiddenInputRef 抢焦点 →
+ * iOS 看到焦点漂移取消键盘弹起（"首次点击 blip"）。
+ * 移动端 IME / 语音输入走 hiddenInputRef，xterm helper textarea 不被需要。
+ * 桌面（pointer: fine）xterm 自己的 keydown 监听照常工作（挂在 xterm-screen），
+ * 不依赖此 textarea。
+ */
+@media (pointer: coarse) {
+  .xterm-helper-textarea {
+    display: none !important;
+  }
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+}
+
+/* xterm.js dark theme override */
+.xterm .xterm-viewport {
+  background-color: transparent !important;
+}
+
+/* OPC markdown rendering (charter / decisions / lessons)。
+   Tailwind v4 默认没装 typography 插件，自己定义最小的版式让 ReactMarkdown
+   产出的 h1/h2/p/ul/code/blockquote 在深色背景下能读。 */
+.opc-md {
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+.opc-md > * + * {
+  margin-top: 0.75rem;
+}
+.opc-md h1 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: rgb(244 244 245); /* zinc-100 */
+  margin-top: 1.25rem;
+}
+.opc-md h2 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: rgb(228 228 231); /* zinc-200 */
+  margin-top: 1rem;
+}
+.opc-md h3 {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: rgb(228 228 231);
+  margin-top: 0.875rem;
+}
+.opc-md a {
+  color: rgb(56 189 248); /* sky-400 */
+  text-decoration: underline;
+}
+.opc-md strong {
+  color: rgb(244 244 245);
+}
+.opc-md ul,
+.opc-md ol {
+  padding-left: 1.5rem;
+}
+.opc-md ul {
+  list-style: disc;
+}
+.opc-md ol {
+  list-style: decimal;
+}
+.opc-md li {
+  margin-top: 0.25rem;
+}
+.opc-md code {
+  background: rgb(39 39 42); /* zinc-800 */
+  color: rgb(228 228 231);
+  padding: 0.05rem 0.3rem;
+  border-radius: 0.25rem;
+  font-size: 0.85em;
+}
+.opc-md pre {
+  background: rgb(24 24 27); /* zinc-900 */
+  border: 1px solid rgb(39 39 42);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  overflow-x: auto;
+}
+.opc-md pre code {
+  background: transparent;
+  padding: 0;
+}
+.opc-md blockquote {
+  border-left: 3px solid rgb(63 63 70); /* zinc-700 */
+  padding-left: 0.75rem;
+  color: rgb(161 161 170); /* zinc-400 */
+}
+.opc-md table {
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+.opc-md th,
+.opc-md td {
+  border: 1px solid rgb(39 39 42);
+  padding: 0.4rem 0.6rem;
+  text-align: left;
+}
+.opc-md th {
+  background: rgb(24 24 27);
+  color: rgb(228 228 231);
+}
+.opc-md hr {
+  border-color: rgb(39 39 42);
+}

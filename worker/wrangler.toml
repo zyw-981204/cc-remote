@@ -1,0 +1,26 @@
+name = "cc-remote"
+main = "src/index.ts"
+compatibility_date = "2026-05-15"
+compatibility_flags = ["nodejs_compat"]
+
+# workers.dev 免费子域：https://cc-remote.<your-cloudflare-subdomain>.workers.dev
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SESSION_DO"
+class_name = "SessionDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SessionDO"]
+
+# D1 binding 在 P1 后期 enable，先注释掉
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "cc-remote"
+# database_id = "TBD"
+
+[vars]
+# 公开变量；secret 通过 `wrangler secret put` 设置
+# Replace with your deployed Cloudflare Pages origin (comma-separated; e.g. add http://localhost:5173 for local dev)
+ALLOWED_ORIGINS = "https://<your-pages-project>.pages.dev"
